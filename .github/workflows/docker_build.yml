@@ -22,9 +22,23 @@ on:
         required: true
         type: string
 
+env:
+  IMAGE: ghcr.io/offworldlabs/tar1090-node
+
 jobs:
   build:
-    runs-on: ubuntu-24.04-arm  # Native ARM runner
+    name: build (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}  # native runner per arch, no QEMU
     permissions: { contents: read, packages: write }
 
     steps:
@@ -39,51 +53,81 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and load tar1090-node
+        if: ${{ inputs.publish != 'true' }}
         uses: docker/build-push-action@v6
         with:
           context: .
           file: Dockerfile
-          push: false
+          platforms: ${{ matrix.platform }}
           load: true
           tags: tar1090-node:${{ inputs.tag }}
-          cache-from: type=registry,ref=ghcr.io/offworldlabs/tar1090-node:cache
-          cache-to: type=registry,ref=ghcr.io/offworldlabs/tar1090-node:cache,mode=max
+          cache-from: type=registry,ref=${{ env.IMAGE }}:cache-${{ matrix.arch }}
+          cache-to: type=registry,ref=${{ env.IMAGE }}:cache-${{ matrix.arch }},mode=max
           labels: |
             org.opencontainers.image.source=${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
 
-      - name: Export image to tarball
-        run: |
-          docker save tar1090-node:${{ inputs.tag }} -o /tmp/tar1090-node.tar
+      - name: Build and push tar1090-node by digest
+        id: push
+        if: ${{ inputs.publish == 'true' }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=registry,ref=${{ env.IMAGE }}:cache-${{ matrix.arch }}
+          cache-to: type=registry,ref=${{ env.IMAGE }}:cache-${{ matrix.arch }},mode=max
+          labels: |
+            org.opencontainers.image.source=${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
 
-      - name: Upload image artifact
+      - name: Export digest
+        if: ${{ inputs.publish == 'true' }}
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest
+        if: ${{ inputs.publish == 'true' }}
         uses: actions/upload-artifact@v4
         with:
-          name: tar1090-node-image
-          path: /tmp/tar1090-node.tar
+          name: digests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
           retention-days: 1
 
-  publish:
+  merge:
     needs: build
     if: ${{ inputs.publish == 'true' }}
-    runs-on: ubuntu-24.04-arm  # Native ARM runner
+    runs-on: ubuntu-24.04
     permissions: { contents: read, packages: write }
 
     steps:
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v3
+
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Download image
-        uses: actions/download-artifact@v4
-        with:
-          name: tar1090-node-image
-          path: /tmp
-
-      - name: Load and push tar1090-node
+      - name: Push multi-arch tar1090-node manifest
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          TAG: ${{ inputs.tag }}
         run: |
-          docker load -i /tmp/tar1090-node.tar
-          docker tag tar1090-node:${{ inputs.tag }} ghcr.io/offworldlabs/tar1090-node:${{ inputs.tag }}
-          docker push ghcr.io/offworldlabs/tar1090-node:${{ inputs.tag }}
+          refs=()
+          for digest in *; do refs+=("$IMAGE@sha256:$digest"); done
+          test "${#refs[@]}" -eq 2
+          docker buildx imagetools create -t "$IMAGE:$TAG" "${refs[@]}"
+          docker buildx imagetools inspect "$IMAGE:$TAG"
